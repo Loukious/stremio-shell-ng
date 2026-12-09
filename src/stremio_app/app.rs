@@ -742,6 +742,21 @@ pub fn getvidinfo(type_: &str, id: &str, season: &str, episode: &str) -> Option<
         Err(_) => return None, // Return None if the request fails
     };
 
+    let json = serde_json::from_str(&response_text).ok()?;
+    video_info_from_metadata(&json, type_, id, season, episode)
+}
+
+fn video_info_from_metadata(
+    json: &Value,
+    type_: &str,
+    id: &str,
+    season: &str,
+    episode: &str,
+) -> Option<VideoInfo> {
+    if !json.is_object() {
+        return None;
+    }
+
     // Default values
     let mut video_info = VideoInfo {
         poster: "default_poster_url".to_string(),
@@ -750,12 +765,6 @@ pub fn getvidinfo(type_: &str, id: &str, season: &str, episode: &str) -> Option<
         thumbnail: "default_thumbnail_url".to_string(),
         epname: "Unknown Episode Name".to_string(),
     };
-
-    // Parse the JSON response
-    let json: Value = serde_json::from_str(&response_text).unwrap_or_default();
-    if !json.is_object() {
-        return None; // Return None if JSON parsing fails
-    }
 
     if let Some(meta) = json.get("meta") {
         if let Some(poster) = meta.get("poster").and_then(|p| p.as_str()) {
@@ -802,9 +811,31 @@ pub fn getvidinfo(type_: &str, id: &str, season: &str, episode: &str) -> Option<
     Some(video_info)
 }
 
-fn parse_video_id(video_id: &str) -> (String, String, String, String) {
+fn activity_route_path(url: &str) -> &str {
+    let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let route = if fragment.starts_with('/') {
+        fragment
+    } else {
+        path
+    };
+    route.split(['?', '#']).next().unwrap_or(route)
+}
+
+fn parse_player_route(
+    route: &str,
+) -> Result<(String, String, String, String), std::string::FromUtf8Error> {
+    let encoded_id = route
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let decoded_id = decode(encoded_id)?;
+    let video_id = decoded_id
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(decoded_id.as_ref());
     let parts: Vec<&str> = video_id.split(':').collect();
-    if parts.first() == Some(&"kitsu") {
+    Ok(if parts.first() == Some(&"kitsu") {
         match parts.len() {
             2 => (
                 "movie".to_string(),
@@ -846,6 +877,84 @@ fn parse_video_id(video_id: &str) -> (String, String, String, String) {
                 "".to_string(),
             ),
         }
+    })
+}
+
+#[cfg(test)]
+mod discord_presence_tests {
+    use super::*;
+
+    #[test]
+    fn resumed_episode_matches_metadata() {
+        let url = concat!(
+            "https://web.stremio.com/#/player/stream/series/tt1234567/tt1234567%3A1%3A7",
+            "?position=26000&next=/detail/series/tt7654321#video"
+        );
+        let (media_type, id, season, episode) =
+            parse_player_route(activity_route_path(url)).unwrap();
+        assert_eq!(media_type, "series");
+        assert_eq!(id, "tt1234567");
+        assert_eq!(season, "1");
+        assert_eq!(episode, "7");
+
+        let metadata = serde_json::json!({
+            "meta": {
+                "name": "Example Series",
+                "videos": [
+                    {"id": "tt1234567:1:6", "title": "Previous Episode"},
+                    {
+                        "id": "tt1234567:1:7",
+                        "title": "Episode Seven",
+                        "thumbnail": "https://example.com/episode-7.jpg"
+                    }
+                ]
+            }
+        });
+        let info =
+            video_info_from_metadata(&metadata, &media_type, &id, &season, &episode).unwrap();
+        assert_eq!(info.epname, "Episode Seven");
+        assert_eq!(info.thumbnail, "https://example.com/episode-7.jpg");
+    }
+
+    #[test]
+    fn player_routes_preserve_movie_and_kitsu_ids() {
+        let cases = [
+            (
+                "#/player/stream/tt1234567?position=26000",
+                ("movie", "tt1234567", "", ""),
+            ),
+            (
+                "#/player/stream/kitsu%3A1234#bookmark",
+                ("movie", "kitsu:1234", "", ""),
+            ),
+            (
+                "#/player/stream/kitsu%3A1234%3A7%3Fposition%3D26000",
+                ("series", "kitsu:1234", "", "7"),
+            ),
+        ];
+        for (url, expected) in cases {
+            let (media_type, id, season, episode) =
+                parse_player_route(activity_route_path(url)).unwrap();
+            assert_eq!(
+                (
+                    media_type.as_str(),
+                    id.as_str(),
+                    season.as_str(),
+                    episode.as_str()
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn detail_route_excludes_navigation_options() {
+        assert_eq!(
+            activity_route_path(
+                "https://web.stremio.com/?shell=1#/detail/series/tt1234567?season=1"
+            ),
+            "/detail/series/tt1234567"
+        );
     }
 }
 
@@ -1045,9 +1154,9 @@ pub fn spawn_discordrpc_loop(
                             }
                         };
 
-                        // Always send activity update (heartbeat)
-                        let is_player = cur_url.contains("/player/");
-                        let is_detail = cur_url.contains("/detail/");
+                        let route = activity_route_path(&cur_url);
+                        let is_player = route.contains("/player/");
+                        let is_detail = route.contains("/detail/");
 
                         // Always send activity update (heartbeat)
                         let activity_result = if is_player || is_detail {
@@ -1058,24 +1167,21 @@ pub fn spawn_discordrpc_loop(
                                 episode = String::new();
 
                                 if is_player {
-                                    let video_id = match decode(
-                                        cur_url.split('/').next_back().unwrap_or(""),
-                                    ) {
-                                        Ok(decoded) => decoded,
-                                        Err(e) => {
-                                            eprintln!("⚠️ URL decoding failed: {e}");
-                                            continue;
-                                        }
-                                    };
-
                                     let (parsed_type, parsed_id, parsed_season, parsed_episode) =
-                                        parse_video_id(&video_id);
+                                        match parse_player_route(route) {
+                                            Ok(parsed) => parsed,
+                                            Err(e) => {
+                                                eprintln!("⚠️ URL decoding failed: {e}");
+                                                continue;
+                                            }
+                                        };
                                     type_ = parsed_type;
                                     season = parsed_season;
                                     episode = parsed_episode;
 
                                     video_info = getvidinfo(&type_, &parsed_id, &season, &episode);
-                                } else if let Some(detail_part) = cur_url.split("/detail/").nth(1) {
+                                } else if let Some((_, detail_part)) = route.split_once("/detail/")
+                                {
                                     let parts: Vec<&str> = detail_part.split('/').collect();
                                     if parts.len() >= 2 {
                                         type_ = parts[0].to_string();
