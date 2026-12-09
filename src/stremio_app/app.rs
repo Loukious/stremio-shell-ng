@@ -33,7 +33,7 @@ use winapi::shared::windef::{HBRUSH, HDC, HWND, RECT};
 use winapi::um::wingdi::{GetStockObject, BLACK_BRUSH};
 use winapi::um::{
     winbase::CREATE_BREAKAWAY_FROM_JOB,
-    winuser::{FillRect, GetClientRect, WM_ERASEBKGND, WS_EX_TOPMOST},
+    winuser::{FillRect, GetClientRect, GetDpiForWindow, WM_ERASEBKGND, WS_EX_TOPMOST},
 };
 struct SafeHwnd(*mut c_void);
 unsafe impl Send for SafeHwnd {}
@@ -2377,8 +2377,22 @@ impl MainWindow {
         }
     }
     fn on_min_max(&self, data: &nwg::EventData) {
-        let data = data.on_min_max();
-        data.set_min_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT);
+        let system_dpi = unsafe { nwg::dpi() };
+        let window_dpi = self
+            .window
+            .handle
+            .hwnd()
+            .map_or(0, |hwnd| unsafe { GetDpiForWindow(hwnd) });
+        // NWG converts the size using the system DPI, so compensate for the window's DPI.
+        let scale = if system_dpi > 0 && window_dpi > 0 {
+            f64::from(window_dpi) / f64::from(system_dpi)
+        } else {
+            1.0
+        };
+        data.on_min_max().set_min_size(
+            (f64::from(WINDOW_MIN_WIDTH) * scale).round() as i32,
+            (f64::from(WINDOW_MIN_HEIGHT) * scale).round() as i32,
+        );
     }
     fn on_paint(&self) {
         if !self.splash_screen.visible() {
