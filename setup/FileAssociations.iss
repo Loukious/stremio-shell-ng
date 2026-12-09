@@ -62,6 +62,25 @@ begin
   RegWriteStringValue(HKCU, Key + '\shell\open\command', '', ExpandConstant('"{app}\{#MyAppExeName}" "%1"'));
 end;
 
+{ Older shells pass /TASKS=runapp, which replaces the previous task selection. }
+function IsLegacyUpdate: Boolean;
+begin
+  Result := (ParamCount = 4) and
+    (CompareText(ParamStr(1), '/SILENT') = 0) and
+    (CompareText(ParamStr(2), '/NOCANCEL') = 0) and
+    (CompareText(ParamStr(3), '/FORCECLOSEAPPLICATIONS') = 0) and
+    (CompareText(ParamStr(4), '/TASKS=runapp') = 0);
+end;
+
+<event('NextButtonClick')>
+function KeepAssociationsOnLegacyUpdate(CurPageID: Integer): Boolean;
+begin
+  if (CurPageID = wpSelectTasks) and IsLegacyUpdate and
+    (TorrentWasRegistered or OwnsClass('Stremio.torrent')) then
+    WizardSelectTasks('assoctorrent');
+  Result := True;
+end;
+
 procedure UpdateFileAssociations;
 begin
   { Remove the malformed OpenWith entry written by older installers. }
